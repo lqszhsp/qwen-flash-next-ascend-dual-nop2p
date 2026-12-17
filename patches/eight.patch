@@ -1,0 +1,84 @@
+--- a/mhc/text_gated_residual/op_kernel/arch22/small_model_fullb/a2_fullb_kernel.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch22/small_model_fullb/a2_fullb_kernel.hpp
+@@ -456,6 +456,27 @@
+                 if ASCEND_IS_AIV {
++                    // V0 published Xn before C0. C1 is still producing Up.
++                    bool eight50 = false;
++                    if constexpr (TILING_KEY_IS(14) && std::is_same_v<Element, bfloat16_t>) {
++                        eight50 = params.fuseOut != nullptr && M == 1u && actualM == 1u && row == 0u && d == 10240u && channels == 4u &&
++                            hidden == 2560u && r == 320u && usedAic == 20u && useCombine &&
++                            params.ptrInvRms == nullptr && params.ptrGamma != nullptr &&
++                            params.tilingFromUnpacked && params.tilingUnpacked->hasGamma &&
++                            !params.tilingUnpacked->needBackward && params.ptrUpPreAct == nullptr &&
++                            params.ptrDownPreAct == nullptr;
++                        if (eight50 && GetBlockIdx() < 8u) {
++                            blockV2.EightXn50(resource, GetBlockIdx());
++                        }
++                    }
+                     HcAivWait(c1Slot == 0 ? FLAG_C1_0 : FLAG_C1_1);
+                     HcAivSyncAll();
++                    if constexpr (TILING_KEY_IS(14) && std::is_same_v<Element, bfloat16_t>) {
++                        if (eight50) {
++                            if (GetBlockIdx() < 8u) {
++                                blockV2.Finish50(resource, GetBlockIdx());
++                            }
++                            continue;
++                        }
++                    }
+                     uint32_t aivIdx = 0;
+                     uint32_t totalAiv = 1;
+                     HcAivRowRange(actualM, hidden * szT, usedAic, aivIdx, totalAiv);
+--- a/mhc/text_gated_residual/op_kernel/arch22/block/block_epilogue_hc_v2.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch22/block/block_epilogue_hc_v2.hpp
+@@ -222,6 +222,51 @@
+         PipeBarrier<PIPE_ALL>();
+     }
+ 
++    // BF16 key 14, M=1: split columns, retain every channel and rounding boundary.
++    template <class Resource>
++    CATLASS_DEVICE void EightXn50(Resource& resource, uint32_t lane)
++    {
++        using namespace AscendC;
++        auto bytes = resource.ubBuf.template GetBufferByByte<uint8_t>(0);
++        auto xn = bytes.template ReinterpretCast<Element>();
++        auto x = bytes[5120].template ReinterpretCast<float>();
++        DataCopyParams rows{4, 20, 140, 0};
++        DataCopy(xn, gXn_[lane * 320], rows);
++        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
++        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
++        Cast(x, xn, RoundMode::CAST_NONE, 1280u);
++    }
++
++    template <class Resource>
++    CATLASS_DEVICE void Finish50(Resource& resource, uint32_t lane)
++    {
++        using namespace AscendC;
++        constexpr uint32_t width = 320u;
++        constexpr uint32_t count = 4u * width;
++        auto bytes = resource.ubBuf.template GetBufferByByte<uint8_t>(0);
++        auto up = bytes.template ReinterpretCast<Element>();
++        auto x = bytes[5120].template ReinterpretCast<float>();
++        auto work = bytes[15360].template ReinterpretCast<float>();
++        auto rounded = bytes[25600].template ReinterpretCast<Element>();
++        auto mix = bytes[30720].template ReinterpretCast<float>();
++        auto ones = bytes[33280].template ReinterpretCast<float>();
++        auto result = bytes[33312].template ReinterpretCast<Element>();
++        DataCopyParams rows{4, 20, 140, 0};
++        DataCopy(up, gUp_[lane * width], rows);
++        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
++        Duplicate(ones, 1.0f, 8);
++        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
++        Cast(work, up, RoundMode::CAST_NONE, count);
++        PipeBarrier<PIPE_V>();
++        Muls(work, work, -1.0f, count);
++        PipeBarrier<PIPE_V>();
++        SigmoidMulAcc(mix, ones, x, work, rounded, 4u, width, 0.25f);
++        Cast(result, mix, RoundMode::CAST_RINT, width);
++        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
++        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
++        DataCopy(gMixed_[lane * width], result, width);
++        PipeBarrier<PIPE_ALL>();
++    }
+ private:
+     // ubTmp 进入时已经是 -up。ones 是 1 个 block 的 1，Counter 模式下 src0 步长为 0。
+     CATLASS_DEVICE

@@ -1,0 +1,106 @@
+--- a/mhc/text_gated_residual/op_kernel/arch22/small_model_fullb/a2_fullb_common.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch22/small_model_fullb/a2_fullb_common.hpp
+@@ -209,5 +209,8 @@
+         GM_ADDR ptrInvRms;
+         GM_ADDR ptrDownPreAct;
+         GM_ADDR ptrUpPreAct;
++        GM_ADDR fuseBlock;
++        GM_ADDR fuseGate;
++        GM_ADDR fuseOut;
+         GM_ADDR userWs;
+         GM_ADDR tiling;
+--- a/mhc/text_gated_residual/op_kernel/text_gated_residual.cpp
++++ b/mhc/text_gated_residual/op_kernel/text_gated_residual.cpp
+@@ -98,5 +98,15 @@
+     params.ptrMixed = mixed;
+     params.ptrInject = inject;
+-    if constexpr (TILING_KEY_IS(20) || TILING_KEY_IS(17) || TILING_KEY_IS(18) || TILING_KEY_IS(21)) {
++    // Private direct-launch ABI only. Standard inference descriptors have pad3 == 0.
++    if constexpr (TILING_KEY_IS(14) && std::is_same_v<Element, bfloat16_t>) {
++        if (tilingData.pad3 == 0x46353031u && tilingData.M == 1u && tilingData.usedAic == 20u &&
++            tilingData.hasGamma && tilingData.useCombine && !tilingData.needBackward &&
++            HcValidGm(gamma) && HcValidGm(invRms) && HcValidGm(downPreAct) && HcValidGm(upPreAct)) {
++            params.fuseBlock = invRms;
++            params.fuseGate = downPreAct;
++            params.fuseOut = upPreAct;
++        }
++    }
++    if constexpr (TILING_KEY_IS(20) || TILING_KEY_IS(17) || TILING_KEY_IS(18) || TILING_KEY_IS(21)) {
+         const bool cache = tilingData.needBackward == 1u && HcValidGm(invRms) && HcValidGm(downPreAct);
+         params.ptrInvRms = cache ? invRms : nullptr;
+--- a/mhc/text_gated_residual/op_kernel/arch22/small_model_fullb/a2_fullb_kernel.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch22/small_model_fullb/a2_fullb_kernel.hpp
+@@ -350,5 +350,8 @@
+                             blockV0.Init(params.ptrX, c.f_ptrXn, params.ptrGamma + off * sizeof(float),
+                                          nullptr, false, false);
+-                            blockV0(resource, off, off, 1u, hidden, 1u, hidden, eps, useCombine, true, 0);
++                            if constexpr (TILING_KEY_IS(14) && std::is_same_v<Element, bfloat16_t>) {
++                                blockV0(resource, off, off, 1u, hidden, 1u, hidden, eps, useCombine, true, 0, 0,
++                                        params.fuseBlock, params.fuseGate, params.fuseOut);
++                            }
+                         }
+                     } else {
+--- a/mhc/text_gated_residual/op_kernel/arch22/block/block_epilogue_hc_v0.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch22/block/block_epilogue_hc_v0.hpp
+@@ -60,5 +60,6 @@
+     CATLASS_DEVICE void operator()(Resource& resource, int64_t offX, int64_t offXn, uint32_t actualM, uint32_t d,
+                                    uint32_t channels, uint32_t hidden, float eps, bool useCombine,
+-                                   bool disableSubSplit = false, int64_t offInv = 0, uint32_t taskRows = 0)
++                                   bool disableSubSplit = false, int64_t offInv = 0, uint32_t taskRows = 0,
++                                   GM_ADDR fuseBlock = nullptr, GM_ADDR fuseGate = nullptr, GM_ADDR fuseOut = nullptr)
+     {
+         using namespace AscendC;
+@@ -245,5 +246,52 @@
+                 SetFlag<HardEvent::MTE2_V>(evN);
+             }
+-            LocalTensor<Element> curIn = inSlot[slot];
++            LocalTensor<Element> curIn = inSlot[slot];
++            if constexpr (TILING_KEY_IS(14) && std::is_same_v<Element, bfloat16_t>) {
++                if (fuseOut != nullptr) {
++                    // One AIV per channel; generic V0 scratch ends below 64 KiB here.
++                    constexpr uint32_t width = 2560;
++                    auto v = ub[65536].template ReinterpretCast<Element>();
++                    auto gates = ub[70656].template ReinterpretCast<Element>();
++                    auto vf = ub[70688].template ReinterpretCast<float>();
++                    auto gf = ub[80928].template ReinterpretCast<float>();
++                    auto broadcast = ub[80992].template ReinterpretCast<float>();
++                    auto rounded = ub[81248].template ReinterpretCast<Element>();
++                    GlobalTensor<Element> block, gate, next;
++                    block.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(fuseBlock));
++                    gate.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(fuseGate));
++                    next.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(fuseOut));
++                    DataCopy(v, block, width);
++                    DataCopyExtParams gateBytes{1, 8, 0, 0, 0};
++                    DataCopyPadExtParams<Element> pad{true, 0, 12, static_cast<Element>(0)};
++                    DataCopyPad(gates, gate, gateBytes, pad);
++                    SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
++                    Cast(ubXFp32, curIn, RoundMode::CAST_NONE, width);
++                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
++                    Cast(vf, v, RoundMode::CAST_NONE, width);
++                    Cast(gf, gates, RoundMode::CAST_NONE, 16);
++                    PipeBarrier<PIPE_V>();
++                    Brcb(broadcast, gf, 1, {1, 8});
++                    PipeBarrier<PIPE_V>();
++                    const uint32_t channel = GetBlockIdx();
++                    SetMaskCount();
++                    SetVectorMask<float, MaskMode::COUNTER>(width);
++                    Mul<float, false>(ubRowF, vf, broadcast[channel * 8], MASK_PLACEHOLDER, 1, mulBrcParams);
++                    PipeBarrier<PIPE_V>();
++                    SetMaskNorm();
++                    ResetMask();
++                    Cast(rounded, ubRowF, RoundMode::CAST_RINT, width);
++                    PipeBarrier<PIPE_V>();
++                    Cast(vf, rounded, RoundMode::CAST_NONE, width);
++                    PipeBarrier<PIPE_V>();
++                    Add(ubRowF, ubXFp32, vf, width);
++                    PipeBarrier<PIPE_V>();
++                    Cast(rounded, ubRowF, RoundMode::CAST_RINT, width);
++                    SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
++                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID2);
++                    DataCopy(next[offX], rounded, width);
++                    PipeBarrier<PIPE_V>();
++                    curIn = rounded;
++                }
++            }
+             if constexpr (std::is_same_v<Element, float>) {
+                 Mul(ubRowF, curIn, curIn, hidden);

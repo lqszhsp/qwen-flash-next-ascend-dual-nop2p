@@ -1,0 +1,15 @@
+{
+  "base": "sha256:29f9a8595ce3d8dbfa865e50bcd2e43d859b89ea2616461260769b0f91f558b3",
+  "production": "sha256:53d830acc6826b0b7d32c6d4126ba00fb9a56c6fd94dae059428c1dd9ef22e14",
+  "overlay": {
+    "/opt/qwen38-venv/lib/python3.12/site-packages/tgr_adapter.py": "1503793725780c0f53977ff574fec556b070bef5ca786672cc4a0376d53e9f95",
+    "/opt/qwen38-venv/lib/python3.12/site-packages/fuse50_private.py": "998456af2a9fd2cbbfe75429d8b1528957c14918e3d1434e6859f54d5a717d56",
+    "/opt/qwen38-runtime/vllm-ascend/vllm_ascend/ops/gdn.py": "617d150a69044a79d3be27fb20229ad82a4c04a0b4d8abb269018561c95536c5",
+    "/opt/qwen38-venv/lib/python3.12/site-packages/grid50_private.py": "b36814b01f11975f79ac29e50cd14af7f3dd2c72991b92e96eef4cff7f789c02",
+    "/opt/qwen38-venv/lib/python3.12/site-packages/tap50_private.py": "85b78e810a2d3fe18de9f260bb6a82e41405c23d3561118ae23cbd8cabb504b0",
+    "/opt/tap50/tap.o": "6e27d2e05eaa6e9524123d1eb7d2081d0e1c5806e0d454f4ac57d43190e4493d",
+    "/opt/grid50/fan24.o": "48d05a420ed4dd2096fdc3532fb715e172aeff9637db0d80a4ec5cdbd3165402",
+    "/opt/fuse50/candidate.o": "ab58834a058751592ac9bc25ebc15cf5c40ffe322d5728461045f715262ac311",
+    "/opt/fuse50/candidate.json": "ac00875e5e660afed4102448e300f7353280f3397e6ff88c59053972c9230f83"
+  }
+}

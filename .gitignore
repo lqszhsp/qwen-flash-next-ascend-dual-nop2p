@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.o
+*.so
+*.safetensors
+*.bin
+*.log
+*.tar*
+.env
+state/
+artifacts/

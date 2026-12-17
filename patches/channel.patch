@@ -1,0 +1,40 @@
+--- a/mhc/text_gated_residual/op_kernel/arch22/small_model_fullb/a2_fullb_kernel.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch22/small_model_fullb/a2_fullb_kernel.hpp
+@@ -336,12 +336,30 @@
+                     uint32_t aivIdx = 0;
+                     uint32_t totalAiv = 1;
+-                    uint32_t v0Bytes = params.ptrInvRms != nullptr ? channels * sizeof(float) : d * szT;
+-                    HcAivRowRange(actualM, v0Bytes, usedAic, aivIdx, totalAiv);
+-                    if (aivIdx < totalAiv) {
+-                        uint32_t m = aivIdx;
+-                        int64_t off = static_cast<int64_t>(row + m) * d;
+-                        blockV0(resource, off, off, (totalAiv - aivIdx), d, channels, hidden, eps, useCombine, true,
+-                                static_cast<int64_t>(row + m) * channels);
++                    bool perChannel = false;
++                    if constexpr (TILING_KEY_IS(14) && std::is_same_v<Element, bfloat16_t>) {
++                        perChannel = M == 1u && actualM == 1u && row == 0u && d == 10240u &&
++                                     channels == 4u && hidden == 2560u && r == 320u && usedAic == 20u &&
++                                     useCombine && params.ptrInvRms == nullptr && params.ptrGamma != nullptr &&
++                                     params.tilingFromUnpacked && params.tilingUnpacked->hasGamma &&
++                                     !params.tilingUnpacked->needBackward;
++                    }
++                    if (perChannel) {
++                        const uint32_t ch = GetBlockIdx();
++                        if (ch < channels) {
++                            const int64_t off = static_cast<int64_t>(ch) * hidden;
++                            blockV0.Init(params.ptrX, c.f_ptrXn, params.ptrGamma + off * sizeof(float),
++                                         nullptr, false, false);
++                            blockV0(resource, off, off, 1u, hidden, 1u, hidden, eps, useCombine, true, 0);
++                        }
++                    } else {
++                        uint32_t v0Bytes = params.ptrInvRms != nullptr ? channels * sizeof(float) : d * szT;
++                        HcAivRowRange(actualM, v0Bytes, usedAic, aivIdx, totalAiv);
++                        if (aivIdx < totalAiv) {
++                            uint32_t m = aivIdx;
++                            int64_t off = static_cast<int64_t>(row + m) * d;
++                            blockV0(resource, off, off, (totalAiv - aivIdx), d, channels, hidden, eps, useCombine, true,
++                                    static_cast<int64_t>(row + m) * channels);
++                        }
+                     }
+                     HcAivSyncAll();
+                     if constexpr (TwoWaves)
